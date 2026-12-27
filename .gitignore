@@ -36,3 +36,29 @@ build/
 # Operating system
 .DS_Store
 Thumbs.db
+
+# Local development backups
+*.backup
+*.bak
+*.orig
+
+# Additional SQLite runtime files
+*.sqlite
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+
+# TypeScript build metadata
+*.tsbuildinfo
+
+# Local logs
+*.log
+
+# Private key files
+*.pem
+*.key

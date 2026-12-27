@@ -43,4 +43,27 @@ class ToolSimulator:
                     "content": self.sample_files[filename],
                 }
 
+        if tool_name == "file_writer":
+
+            if operation == "write":
+                filename = parameters.get("filename")
+                content = parameters.get("content")
+
+                if not isinstance(filename, str) or not filename.strip():
+                    raise ValueError("A valid filename is required.")
+
+                if filename != filename.strip() or "/" in filename or "\\" in filename:
+                    raise ValueError("Only simple filenames are allowed.")
+
+                if not isinstance(content, str):
+                    raise ValueError("File content must be text.")
+
+                self.sample_files[filename] = content
+
+                return {
+                    "filename": filename,
+                    "written": True,
+                    "storage": "in-memory simulation",
+                }
+
         raise ValueError("Unsupported tool or operation.")

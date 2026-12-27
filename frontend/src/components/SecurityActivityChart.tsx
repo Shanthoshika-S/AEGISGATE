@@ -60,14 +60,14 @@ function SecurityActivityChart({ data }: SecurityActivityChartProps) {
 
         <XAxis
           dataKey="date"
-          tick={{ fill: "#8292a9", fontSize: 12 }}
+          tick={{ fill: "#a6b7cd", fontSize: 13 }}
           axisLine={false}
           tickLine={false}
         />
 
         <YAxis
           allowDecimals={false}
-          tick={{ fill: "#8292a9", fontSize: 12 }}
+          tick={{ fill: "#a6b7cd", fontSize: 13 }}
           axisLine={false}
           tickLine={false}
         />

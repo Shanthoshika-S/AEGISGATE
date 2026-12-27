@@ -20,12 +20,21 @@ import {
   RefreshCw,
   Clock3,
   XCircle,
+  ClipboardCheck,
+  FileSearch,
+  FlaskConical,
+  BrainCircuit,
 } from "lucide-react";
 
 const SecurityActivityChart = lazy(
   () => import("./components/SecurityActivityChart")
 );
 
+import ApprovalCenter from "./components/ApprovalCenter";
+import ForensicCenter from "./components/ForensicCenter";
+import AttackLab from "./components/AttackLab";
+import RiskIntelligence from "./components/RiskIntelligence";
+import AgentCommandCenter from "./components/AgentCommandCenter";
 import { api } from "./services/api";
 import type {
   SecurityEvent,
@@ -42,6 +51,11 @@ const navigation = [
   { label: "Security Events", icon: ScrollText },
   { label: "Integrity Verification", icon: Fingerprint },
   { label: "Tool Activity", icon: Terminal },
+  { label: "Human Approval Center", icon: ClipboardCheck },
+  { label: "Forensic Investigation Center", icon: FileSearch },
+  { label: "Attack Simulation Lab", icon: FlaskConical },
+  { label: "Agent Risk Intelligence", icon: BrainCircuit },
+  { label: "Live Agent Command Center", icon: Terminal },
 ];
 
 function App() {
@@ -144,7 +158,11 @@ function App() {
 
 
   useEffect(() => {
-    void loadDashboard();
+    const timer = window.setTimeout(() => {
+      void loadDashboard();
+    }, 0);
+
+    return () => window.clearTimeout(timer);
   }, [loadDashboard]);
 
   useEffect(() => {
@@ -1473,6 +1491,16 @@ const decisionCounts = {
       </span>
         </footer>
   </div>
+) : activeSection === "Human Approval Center" ? (
+  <ApprovalCenter />
+) : activeSection === "Forensic Investigation Center" ? (
+  <ForensicCenter />
+) : activeSection === "Attack Simulation Lab" ? (
+  <AttackLab />
+) : activeSection === "Agent Risk Intelligence" ? (
+  <RiskIntelligence />
+) : activeSection === "Live Agent Command Center" ? (
+  null
 ) : activeSection === "Settings" ? (
   <div className="settings-page">
     <section className="welcome-section">
@@ -1904,6 +1932,19 @@ const decisionCounts = {
 
           </>
         )}
+        </div>
+
+        <div
+          id="persistent-agent-command-center"
+          hidden={activeSection !== "Live Agent Command Center"}
+          style={{
+            display: activeSection === "Live Agent Command Center"
+              ? "block"
+              : "none",
+            padding: "24px 38px 38px",
+          }}
+        >
+          <AgentCommandCenter />
         </div>
       </main>
     </div>

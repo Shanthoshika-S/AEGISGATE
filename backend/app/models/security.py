@@ -48,3 +48,6 @@ class ToolExecutionRequest(AgentToolRequest):
 class AgentTaskRequest(BaseModel):
     agent_id: str = "demo-agent"
     task: str = Field(min_length=1, max_length=500)
+class ApprovalDecisionRequest(BaseModel):
+    reviewer: str = Field(default="local-admin", min_length=1, max_length=100)
+    reason: str | None = Field(default=None, max_length=500)

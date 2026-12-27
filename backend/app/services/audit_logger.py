@@ -11,6 +11,34 @@ from app.models.security import AgentToolRequest, SecurityDecision
 
 
 GENESIS_HASH = "GENESIS"
+CURRENT_HASH_VERSION = 2
+
+BASE_HASH_FIELDS = (
+    "event_id",
+    "timestamp",
+    "agent_id",
+    "tool_name",
+    "operation",
+    "resource",
+    "decision",
+    "reason",
+    "executed",
+    "previous_hash",
+)
+
+CORRELATION_FIELDS = (
+    "approval_id",
+    "approval_status",
+    "reviewer",
+)
+
+VALID_APPROVAL_STATUSES = {
+    "PENDING",
+    "PROCESSING",
+    "EXECUTED",
+    "REJECTED",
+    "FAILED",
+}
 
 
 class AuditLogger:
@@ -30,7 +58,12 @@ class AuditLogger:
 
     def initialize_database(self):
 
-        with sqlite3.connect(self.db_path) as connection:
+        with sqlite3.connect(
+            self.db_path, timeout=10
+        ) as connection:
+
+            # Protect schema migration against concurrent writers.
+            connection.execute("BEGIN IMMEDIATE")
 
             connection.execute("""
                 CREATE TABLE IF NOT EXISTS security_events (
@@ -44,11 +77,14 @@ class AuditLogger:
                     reason TEXT NOT NULL,
                     executed INTEGER NOT NULL,
                     previous_hash TEXT,
-                    event_hash TEXT
+                    event_hash TEXT,
+                    approval_id TEXT,
+                    approval_status TEXT,
+                    reviewer TEXT,
+                    hash_version INTEGER
                 )
             """)
 
-            # Support databases created by the earlier version.
             columns = {
                 row[1]
                 for row in connection.execute(
@@ -56,15 +92,29 @@ class AuditLogger:
                 ).fetchall()
             }
 
-            if "previous_hash" not in columns:
-                connection.execute(
-                    "ALTER TABLE security_events ADD COLUMN previous_hash TEXT"
-                )
+            required_columns = {
+                "previous_hash": "TEXT",
+                "event_hash": "TEXT",
+                "approval_id": "TEXT",
+                "approval_status": "TEXT",
+                "reviewer": "TEXT",
+                "hash_version": "INTEGER",
+            }
 
-            if "event_hash" not in columns:
-                connection.execute(
-                    "ALTER TABLE security_events ADD COLUMN event_hash TEXT"
-                )
+            # Add missing columns without rewriting historical events.
+            for column, data_type in required_columns.items():
+
+                if column not in columns:
+                    connection.execute(
+                        f"ALTER TABLE security_events "
+                        f"ADD COLUMN {column} {data_type}"
+                    )
+
+            connection.execute("""
+                CREATE INDEX IF NOT EXISTS
+                    idx_security_events_approval_id
+                ON security_events (approval_id)
+            """)
 
     @staticmethod
     def calculate_hash(event_data: dict) -> str:
@@ -79,20 +129,60 @@ class AuditLogger:
             canonical_data.encode("utf-8")
         ).hexdigest()
 
+    @staticmethod
+    def validate_correlation(
+        approval_id,
+        approval_status,
+        reviewer,
+    ):
+
+        if approval_id is None:
+
+            if approval_status is not None or reviewer is not None:
+                raise ValueError(
+                    "Approval metadata requires an approval ID."
+                )
+
+            return
+
+        if not isinstance(approval_id, str) or not approval_id.strip():
+            raise ValueError("Invalid approval ID.")
+
+        if approval_status not in VALID_APPROVAL_STATUSES:
+            raise ValueError("Invalid approval status.")
+
+        if reviewer is not None:
+
+            if not isinstance(reviewer, str) or not reviewer.strip():
+                raise ValueError("Invalid reviewer identity.")
+
     def log_event(
         self,
         request: AgentToolRequest,
         decision: SecurityDecision,
         executed: bool,
+        *,
+        approval_id: str | None = None,
+        approval_status: str | None = None,
+        reviewer: str | None = None,
     ):
 
+        self.validate_correlation(
+            approval_id,
+            approval_status,
+            reviewer,
+        )
+
         event_id = str(uuid.uuid4())
-        timestamp = datetime.now(timezone.utc).isoformat()
 
-        with sqlite3.connect(self.db_path, timeout=10) as connection:
+        with sqlite3.connect(
+            self.db_path, timeout=10
+        ) as connection:
 
-            # Acquire the write lock before reading the previous hash.
+            # Serialize event insertion and hash-chain updates.
             connection.execute("BEGIN IMMEDIATE")
+
+            timestamp = datetime.now(timezone.utc).isoformat()
 
             previous_event = connection.execute("""
                 SELECT event_hash
@@ -118,6 +208,10 @@ class AuditLogger:
                 "reason": decision.reason,
                 "executed": int(executed),
                 "previous_hash": previous_hash,
+                "approval_id": approval_id,
+                "approval_status": approval_status,
+                "reviewer": reviewer,
+                "hash_version": CURRENT_HASH_VERSION,
             }
 
             event_hash = self.calculate_hash(event_data)
@@ -134,26 +228,41 @@ class AuditLogger:
                     reason,
                     executed,
                     previous_hash,
+                    approval_id,
+                    approval_status,
+                    reviewer,
+                    hash_version,
                     event_hash
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, (
-                event_id,
-                timestamp,
-                request.agent_id,
-                request.tool_name,
-                request.operation,
-                request.resource,
-                decision.action.value,
-                decision.reason,
-                int(executed),
-                previous_hash,
-                event_hash,
-            ))
+                VALUES (
+                    :event_id,
+                    :timestamp,
+                    :agent_id,
+                    :tool_name,
+                    :operation,
+                    :resource,
+                    :decision,
+                    :reason,
+                    :executed,
+                    :previous_hash,
+                    :approval_id,
+                    :approval_status,
+                    :reviewer,
+                    :hash_version,
+                    :event_hash
+                )
+            """, {
+                **event_data,
+                "event_hash": event_hash,
+            })
 
         return event_id
 
-    def get_events(self, limit: int = 100):
+    def get_events(
+        self,
+        limit: int = 100,
+        approval_id: str | None = None,
+    ):
 
         limit = max(1, min(limit, 500))
 
@@ -161,15 +270,26 @@ class AuditLogger:
 
             connection.row_factory = sqlite3.Row
 
-            rows = connection.execute("""
-                SELECT *
-                FROM security_events
-                ORDER BY rowid DESC
-                LIMIT ?
-            """, (limit,)).fetchall()
+            if approval_id is None:
+
+                rows = connection.execute("""
+                    SELECT *
+                    FROM security_events
+                    ORDER BY rowid DESC
+                    LIMIT ?
+                """, (limit,)).fetchall()
+
+            else:
+
+                rows = connection.execute("""
+                    SELECT *
+                    FROM security_events
+                    WHERE approval_id = ?
+                    ORDER BY rowid DESC
+                    LIMIT ?
+                """, (approval_id, limit)).fetchall()
 
         return [dict(row) for row in rows]
-
 
     def verify_integrity(self):
 
@@ -184,92 +304,155 @@ class AuditLogger:
             """).fetchall()
 
         expected_previous_hash = GENESIS_HASH
+
         checked_events = 0
         legacy_events = 0
+        version_1_events = 0
+        version_2_events = 0
+
         chain_started = False
+        version_2_started = False
+
+        def integrity_failure(event, reason):
+
+            return {
+                "valid": False,
+                "checked_events": checked_events,
+                "legacy_events": legacy_events,
+                "legacy_events_verified": False,
+                "version_1_events": version_1_events,
+                "version_2_events": version_2_events,
+                "failed_event_id": event["event_id"],
+                "reason": reason,
+            }
 
         for event in events:
 
             event = dict(event)
 
-            # Identify records created before hash chaining existed.
+            hash_version = event["hash_version"]
+
+            has_correlation = any(
+                event[field] is not None
+                for field in CORRELATION_FIELDS
+            )
+
+            # Legacy records predate cryptographic hash chaining.
             if not event["event_hash"] and not event["previous_hash"]:
 
                 if chain_started:
-                    return {
-                        "valid": False,
-                        "checked_events": checked_events,
-                        "legacy_events": legacy_events,
-                        "legacy_events_verified": False,
-                        "failed_event_id": event["event_id"],
-                        "reason": "Legacy event found inside the hash chain.",
-                    }
+                    return integrity_failure(
+                        event,
+                        "Legacy event found inside the hash chain.",
+                    )
+
+                if hash_version is not None or has_correlation:
+                    return integrity_failure(
+                        event,
+                        "Unexpected metadata on a legacy event.",
+                    )
 
                 legacy_events += 1
                 continue
 
             if not event["event_hash"] or not event["previous_hash"]:
-                return {
-                    "valid": False,
-                    "checked_events": checked_events,
-                    "legacy_events": legacy_events,
-                    "legacy_events_verified": False,
-                    "failed_event_id": event["event_id"],
-                    "reason": "Incomplete integrity hash data.",
-                }
+
+                return integrity_failure(
+                    event,
+                    "Incomplete integrity hash data.",
+                )
 
             chain_started = True
 
             if event["previous_hash"] != expected_previous_hash:
-                return {
-                    "valid": False,
-                    "checked_events": checked_events,
-                    "legacy_events": legacy_events,
-                    "legacy_events_verified": False,
-                    "failed_event_id": event["event_id"],
-                    "reason": "Previous hash does not match the chain.",
-                }
+
+                return integrity_failure(
+                    event,
+                    "Previous hash does not match the chain.",
+                )
 
             event_data = {
                 key: event[key]
-                for key in (
-                    "event_id",
-                    "timestamp",
-                    "agent_id",
-                    "tool_name",
-                    "operation",
-                    "resource",
-                    "decision",
-                    "reason",
-                    "executed",
-                    "previous_hash",
-                )
+                for key in BASE_HASH_FIELDS
             }
+
+            # Historical version 1 records have NULL version metadata.
+            if hash_version is None:
+
+                if version_2_started:
+
+                    return integrity_failure(
+                        event,
+                        "Hash version downgrade detected.",
+                    )
+
+                if has_correlation:
+
+                    return integrity_failure(
+                        event,
+                        "Unprotected correlation metadata detected.",
+                    )
+
+            elif hash_version == CURRENT_HASH_VERSION:
+
+                version_2_started = True
+
+                try:
+
+                    self.validate_correlation(
+                        event["approval_id"],
+                        event["approval_status"],
+                        event["reviewer"],
+                    )
+
+                except ValueError as error:
+
+                    return integrity_failure(
+                        event,
+                        str(error),
+                    )
+
+                event_data.update({
+                    key: event[key]
+                    for key in CORRELATION_FIELDS
+                })
+
+                event_data["hash_version"] = hash_version
+
+            else:
+
+                return integrity_failure(
+                    event,
+                    "Unsupported hash version.",
+                )
 
             calculated_hash = self.calculate_hash(event_data)
 
             if calculated_hash != event["event_hash"]:
-                return {
-                    "valid": False,
-                    "checked_events": checked_events,
-                    "legacy_events": legacy_events,
-                    "legacy_events_verified": False,
-                    "failed_event_id": event["event_id"],
-                    "reason": "Event data has been modified.",
-                }
+
+                return integrity_failure(
+                    event,
+                    "Event data has been modified.",
+                )
 
             expected_previous_hash = event["event_hash"]
             checked_events += 1
+
+            if hash_version is None:
+                version_1_events += 1
+            else:
+                version_2_events += 1
 
         return {
             "valid": True,
             "checked_events": checked_events,
             "legacy_events": legacy_events,
             "legacy_events_verified": False,
+            "version_1_events": version_1_events,
+            "version_2_events": version_2_events,
             "failed_event_id": None,
             "reason": (
                 "Hash chain verified. Legacy events are not "
                 "covered by cryptographic integrity verification."
             ),
         }
-
